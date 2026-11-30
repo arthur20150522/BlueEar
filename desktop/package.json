@@ -1,0 +1,63 @@
+{
+  "name": "blueear-desktop",
+  "version": "0.1.5",
+  "description": "BlueEar Windows audio workstation",
+  "author": "BlueEar",
+  "private": true,
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "tsc --noEmit && node build.mjs",
+    "start": "npm run build && electron .",
+    "package:win": "npm run build -- --package"
+  },
+  "dependencies": {
+    "lucide-react": "^0.562.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.27.0",
+    "typescript": "^5.9.0"
+  },
+  "build": {
+    "appId": "app.blueear.desktop",
+    "productName": "BlueEar",
+    "artifactName": "${productName}-${version}-${arch}.exe",
+    "toolsets": {
+      "winCodeSign": "1.1.0"
+    },
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "!node_modules/**"
+    ],
+    "extraResources": [
+      {
+        "from": "../native/publish",
+        "to": "native"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.ico",
+      "signExts": ["!createdump.exe"],
+      "signtoolOptions": {
+        "signingHashAlgorithms": ["sha256"]
+      }
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}

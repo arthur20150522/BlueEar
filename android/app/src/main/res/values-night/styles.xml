@@ -1,0 +1,7 @@
+<resources>
+    <style name="BlueEarTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#A8BDFF</item>
+        <item name="android:windowBackground">#121825</item>
+    </style>
+</resources>

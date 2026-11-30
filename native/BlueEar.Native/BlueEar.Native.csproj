@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <BlueEarFramework Condition="'$(BlueEarFramework)' == ''">net8.0-windows10.0.19041.0</BlueEarFramework>
+    <TargetFramework>$(BlueEarFramework)</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>BlueEar.Native</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>0.1.5</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Concentus" Version="2.2.3" GeneratePathProperty="true" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="$(PkgConcentus)\LICENSE" Link="licenses\Concentus.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="licenses\NAudio.txt" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

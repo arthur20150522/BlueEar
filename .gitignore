@@ -1,0 +1,42 @@
+# Local signing material and machine-specific files
+/signing/
+/.codex-attachments/
+/android/local.properties
+/settings.json
+/desktop/settings.json
+credentials.json
+microphone.json
+microphone.json.*
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+
+# Generated dependencies, build output and packages
+/desktop/node_modules/
+/desktop/dist/
+/desktop/release/
+/native/**/bin/
+/native/**/obj/
+/native/publish/
+/android/.gradle/
+/android/**/.kotlin/
+/android/**/build/
+/release/
+*.apk
+*.aab
+*.idsig
+*.log
+
+# Local editor and OS files
+.idea/
+.vs/
+*.user
+.DS_Store
+Thumbs.db
