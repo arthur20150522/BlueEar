@@ -1,0 +1,241 @@
+name: Signed release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.versions.outputs.desktop }}
+      android: ${{ steps.versions.outputs.android }}
+      android-code: ${{ steps.versions.outputs.android-code }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release ref and component versions
+        id: versions
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo 'Expected a vX.Y.Z tag.' >&2
+              exit 1
+            }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+              echo 'The release commit must be reachable from main.' >&2
+              exit 1
+            }
+          elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Run the cloud signing check from main.' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          desktop = json.loads(Path("desktop/package.json").read_text(encoding="utf-8"))["version"]
+          lock = json.loads(Path("desktop/package-lock.json").read_text(encoding="utf-8"))
+          native = ET.parse("native/BlueEar.Native/BlueEar.Native.csproj").findtext("./PropertyGroup/Version")
+          if not re.fullmatch(r"\d+\.\d+\.\d+", desktop) or desktop != native or desktop != lock["version"] or desktop != lock["packages"][""]["version"]:
+              raise SystemExit("Desktop, desktop lockfile and native versions must match.")
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_NAME"] != f"v{desktop}":
+              raise SystemExit("The release tag must match the desktop version.")
+
+          gradle = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          android = re.search(r'^\s*versionName\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$', gradle, re.MULTILINE)
+          code = re.search(r"^\s*versionCode\s*=\s*([1-9][0-9]*)\s*$", gradle, re.MULTILINE)
+          if not android or not code:
+              raise SystemExit("The Android version name and code must be set in the app build script.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"desktop={desktop}", f"android={android[1]}", f"android-code={code[1]}", sep="\n", file=output)
+          PY
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Build and verify signed Windows portable ZIP
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_SIGNER_SHA256: ${{ vars.WINDOWS_SIGNER_SHA256 }}
+          DESKTOP_VERSION: ${{ needs.version.outputs.desktop }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:CSC_KEY_PASSWORD) -or
+              $env:WINDOWS_SIGNER_SHA256 -notmatch '^[A-Fa-f0-9]{64}$') {
+            throw 'Windows release signing is not configured.'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'blueear-release.pfx'
+          $packageDirectory = Join-Path $env:RUNNER_TEMP 'blueear-windows'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64))
+            Remove-Item Env:WINDOWS_PFX_BASE64
+            $env:CSC_LINK = $pfx
+            $env:WIN_CSC_LINK = $pfx
+            $env:WIN_CSC_KEY_PASSWORD = $env:CSC_KEY_PASSWORD
+            ./scripts/Build-Windows.ps1 -Portable -OutputDirectory $packageDirectory -SignerSha256 $env:WINDOWS_SIGNER_SHA256
+            $required = @("BlueEar-$env:DESKTOP_VERSION-Windows-x64-Portable.zip", 'BlueEar-Windows-Publisher.cer')
+            foreach ($name in $required) {
+              if (!(Test-Path -LiteralPath (Join-Path $packageDirectory $name) -PathType Leaf)) {
+                throw "Missing Windows release file $name."
+              }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) {
+              Remove-Item -LiteralPath $pfx -Force
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-signed
+          path: |
+            ${{ runner.temp }}/blueear-windows/BlueEar-${{ needs.version.outputs.desktop }}-Windows-x64-Portable.zip
+            ${{ runner.temp }}/blueear-windows/BlueEar-Windows-Publisher.cer
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Build and verify signed Android APK
+        shell: bash
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          BLUEEAR_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BLUEEAR_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BLUEEAR_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_SIGNER_SHA256: ${{ vars.ANDROID_SIGNER_SHA256 }}
+          ANDROID_VERSION: ${{ needs.version.outputs.android }}
+          ANDROID_VERSION_CODE: ${{ needs.version.outputs.android-code }}
+        run: |
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$BLUEEAR_STORE_PASSWORD" || -z "$BLUEEAR_KEY_ALIAS" ||
+                ! "$ANDROID_SIGNER_SHA256" =~ ^[A-Fa-f0-9]{64}$ ]]; then
+            echo 'Android release signing is not configured.' >&2
+            exit 1
+          fi
+          umask 077
+          export BLUEEAR_KEYSTORE="$RUNNER_TEMP/blueear-release.p12"
+          trap 'rm -f -- "$BLUEEAR_KEYSTORE"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$BLUEEAR_KEYSTORE"
+          unset ANDROID_KEYSTORE_BASE64
+          ./gradlew :app:assembleRelease --no-daemon
+          sdk_build_tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=app/build/outputs/apk/release/app-release.apk
+          signatures=$("$sdk_build_tools/apksigner" verify --verbose --print-certs "$apk")
+          expected_signer="Signer #1 certificate SHA-256 digest: ${ANDROID_SIGNER_SHA256,,}"
+          if ! grep -Fqx "$expected_signer" <<< "$signatures" ||
+             ! grep -Fqx 'Number of signers: 1' <<< "$signatures"; then
+            echo 'The APK must have the expected Android release signer.' >&2
+            exit 1
+          fi
+          metadata=$("$sdk_build_tools/aapt" dump badging "$apk")
+          if ! grep -Fq "package: name='app.blueear.companion' versionCode='$ANDROID_VERSION_CODE' versionName='$ANDROID_VERSION'" <<< "$metadata"; then
+            echo 'The APK package or version does not match the Android app build script.' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/blueear-android"
+          cp "$apk" "$RUNNER_TEMP/blueear-android/BlueEar-$ANDROID_VERSION-Android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-signed
+          path: ${{ runner.temp }}/blueear-android/BlueEar-${{ needs.version.outputs.android }}-Android.apk
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [version, windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-signed
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-signed
+          path: release
+      - name: Upload and check draft assets before publishing
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DESKTOP_VERSION: ${{ needs.version.outputs.desktop }}
+          ANDROID_VERSION: ${{ needs.version.outputs.android }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          assets=(
+            "BlueEar-$DESKTOP_VERSION-Windows-x64-Portable.zip"
+            "BlueEar-$ANDROID_VERSION-Android.apk"
+            BlueEar-Windows-Publisher.cer
+          )
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          assets+=(SHA256SUMS.txt)
+
+          if release_state=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$release_state" == false ]]; then
+              echo "Release $tag is already public. Leaving the existing assets in place."
+              exit 0
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --title "BlueEar $DESKTOP_VERSION" --generate-notes
+          fi
+
+          [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
+          gh release upload "$tag" "${assets[@]}" --clobber
+          verification=$(mktemp -d "$RUNNER_TEMP/blueear-verify.XXXXXX")
+          expected=$(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)
+          actual=$(gh release view "$tag" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          if [[ "$actual" != "$expected" ]]; then
+            echo 'The draft contains an unexpected set of assets.' >&2
+            exit 1
+          fi
+          gh release download "$tag" --dir "$verification"
+          cmp SHA256SUMS.txt "$verification/SHA256SUMS.txt"
+          (cd "$verification" && sha256sum --strict --check SHA256SUMS.txt)
+          gh release edit "$tag" --draft=false --latest

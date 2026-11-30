@@ -1,12 +1,13 @@
 import { access, copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 
-const packageWindows = process.argv.includes("--package");
+const portableWindows = process.argv.includes("--portable");
+const packageWindows = portableWindows || process.argv.includes("--package");
 if (packageWindows) {
   try {
     await access(new URL("../native/publish/BlueEar.Native.exe", import.meta.url));
   } catch {
-    throw new Error("Publish BlueEar.Native to native/publish before building the installer.");
+    throw new Error("Publish BlueEar.Native to native/publish before packaging.");
   }
 }
 
@@ -54,7 +55,8 @@ await Promise.all([
 if (packageWindows) {
   const { default: builder } = await import("electron-builder");
   await builder.build({
-    targets: builder.Platform.WINDOWS.createTarget(["nsis"], builder.Arch.x64),
-    config: process.env.CSC_LINK ? { forceCodeSigning: true } : {},
+    targets: builder.Platform.WINDOWS.createTarget([portableWindows ? "dir" : "nsis"], builder.Arch.x64),
+    publish: "never",
+    config: process.env.CSC_LINK || process.env.WIN_CSC_LINK ? { forceCodeSigning: true } : {},
   });
 }

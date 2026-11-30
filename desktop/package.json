@@ -8,7 +8,8 @@
   "scripts": {
     "build": "tsc --noEmit && node build.mjs",
     "start": "npm run build && electron .",
-    "package:win": "npm run build -- --package"
+    "package:win": "npm run build -- --package",
+    "package:portable": "npm run build -- --portable"
   },
   "dependencies": {
     "lucide-react": "^0.562.0",

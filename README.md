@@ -2,6 +2,8 @@
 
 BlueEar 让 Windows 接收手机通过蓝牙发送的媒体音频，也可以将 Android 手机的麦克风接入电脑。两路可以同时开启。手机是否允许媒体播放期间采集麦克风，取决于手机系统及播放应用。
 
+正式版的 Windows 便携 ZIP 和 Android APK 在 GitHub Releases 下载。[下载 BlueEar](https://github.com/arthur20150522/BlueEar/releases/latest)
+
 | 目录 | 内容 |
 | --- | --- |
 | `desktop/` | Electron 桌面应用与界面 |
@@ -33,6 +35,8 @@ npm.cmd --prefix desktop start
 ```powershell
 .\scripts\Build-Windows.ps1 -Installer
 ```
+
+将参数改为 `-Portable` 可生成同架构的便携 ZIP。解压后运行 `BlueEar/BlueEar.exe`。
 
 ### Android 手机伴侣
 
@@ -114,3 +118,10 @@ Set-Location android
 ```
 
 签名 APK 位于 `android/app/build/outputs/apk/release/app-release.apk`。本地构建产物和发布文件由 Git 忽略。
+
+## GitHub Actions 发布
+
+- 普通推送到 `main` 或提交 PR 时，GitHub 会构建 Windows 测试便携包和 Android 调试 APK。打开对应的 Actions 运行记录，在 **Artifacts** 下载测试包。
+- 发布时，先更新桌面、桌面锁文件和原生项目的版本号，推送到 `main`，再推送与桌面版本一致的 `vX.Y.Z` 标签。Android APK 仍用自身的应用版本号和版本代码。
+- 标签触发 **Signed release**。两个平台通过验签后，工作流上传正式包、Windows 发布者公钥证书和校验清单，核对草稿附件后再公开 Release。发布失败时可在 Actions 中重跑失败任务；若草稿已有附件，重跑会更新它们。已公开的 Release 保留原文件。
+- 在 `main` 手动运行 **Signed release** 可检查云端签名流程，验收包位于该次运行的 **Artifacts**。发布私钥由维护者配置在 GitHub 的 `release` 环境 Secrets 中。
