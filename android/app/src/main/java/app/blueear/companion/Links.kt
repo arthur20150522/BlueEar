@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.net.InetAddresses
 import android.net.Network
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -17,6 +18,8 @@ import okio.ByteString.Companion.toByteString
 import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -26,10 +29,12 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.X509TrustManager
 
 internal interface LinkListener {
     fun progress(status: String) {}
+    fun networkReady() {}
     fun connected()
     fun received(message: Incoming)
     fun ended(reason: String)
@@ -147,7 +152,9 @@ internal class LanLink(
                 .hostnameVerifier { hostname, _ -> hostname.equals(expectedHost, ignoreCase = true) }
                 .dns(object : Dns {
                     override fun lookup(hostname: String): List<InetAddress> {
-                        val addresses = (network?.getAllByName(hostname) ?: InetAddress.getAllByName(hostname)).filter { address ->
+                        val resolved = if (network == null) InetAddress.getAllByName(hostname).toList()
+                            else listOf(InetAddresses.parseNumericAddress(hostname))
+                        val addresses = resolved.filter { address ->
                             address.isSiteLocalAddress || address.isLinkLocalAddress ||
                                 (address.address.size == 16 && (address.address[0].toInt() and 0xfe) == 0xfc)
                         }
@@ -157,9 +164,10 @@ internal class LanLink(
                 })
                 .followRedirects(false)
                 .followSslRedirects(false)
+                .proxy(Proxy.NO_PROXY)
                 .connectTimeout(8, TimeUnit.SECONDS)
             if (network != null) {
-                builder.socketFactory(network.socketFactory).proxy(Proxy.NO_PROXY)
+                builder.socketFactory(network.socketFactory)
             }
             val connectionClient = builder.build()
             client = connectionClient
@@ -171,7 +179,7 @@ internal class LanLink(
             webSocket = connection
             if (terminated.get()) connection.cancel()
         } catch (error: Exception) {
-            end(error.linkMessage("无法连接局域网"))
+            end(openFailure(error))
         }
     }
 
@@ -200,11 +208,14 @@ internal class LanLink(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            end("电脑已关闭局域网连接")
+            end(if (network == null) "电脑已关闭局域网连接" else "电脑已关闭直连会话")
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            end(t.linkMessage("局域网连接已中断"))
+            val reason = if (!ready) openFailure(t, response?.code)
+                else if (network == null) t.linkMessage("局域网连接已中断")
+                else "与电脑的直连已中断。请确认电脑仍开着 Wi-Fi 直连。"
+            end(reason)
         }
     }
 
@@ -230,6 +241,20 @@ internal class LanLink(
     private fun releaseClient(client: OkHttpClient) {
         client.connectionPool.evictAll()
         client.dispatcher.executorService.shutdown()
+    }
+
+    private fun openFailure(error: Throwable, httpCode: Int? = null): String {
+        val networkCheck = if (network == null) "确认手机与电脑在同一个局域网"
+            else "确认电脑仍开着 Wi-Fi 直连"
+        val detail = when {
+            httpCode == 403 -> "电脑拒绝了当前网络的连接（HTTP 403）。请$networkCheck，再生成二维码。"
+            httpCode != null -> "电脑未建立配对连接（HTTP $httpCode）。请确认打开的是 BlueEar，并重新生成二维码。"
+            error is SSLException -> "无法验证电脑证书。请检查两端的日期时间，再扫描新生成的配对码。"
+            error is UnknownHostException -> "无法解析配对码里的电脑局域网地址。请重新生成二维码。"
+            error is SocketTimeoutException -> "连接电脑超时。请$networkCheck，并检查电脑上的防火墙。"
+            else -> "无法连接电脑。请$networkCheck，并检查电脑上的 BlueEar 和 Windows 防火墙。"
+        }
+        return if (network == null) detail else "已加入直连 Wi-Fi。$detail"
     }
 }
 

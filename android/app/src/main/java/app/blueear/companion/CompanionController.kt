@@ -24,7 +24,7 @@ class BlueEarApplication : Application() {
     internal val controller by lazy { CompanionController(this) }
 }
 
-internal enum class LinkPhase { Idle, Connecting, Authenticating, Ready }
+internal enum class LinkPhase { Idle, JoiningWifi, Connecting, Authenticating, Ready, Failed }
 internal enum class MicPhase { Closed, Pending, Starting, Streaming, Muted }
 
 internal data class Computer(
@@ -36,11 +36,13 @@ internal data class Computer(
 
 internal data class CompanionState(
     val pcs: List<Computer> = emptyList(),
-    val active: UUID? = null,
+    val pcId: UUID? = null,
     val pcName: String? = null,
     val transport: Transport? = null,
     val directWifi: Boolean = false,
     val linkPhase: LinkPhase = LinkPhase.Idle,
+    val canRetryConnection: Boolean = false,
+    val retrySaved: Boolean = false,
     val micPhase: MicPhase = MicPhase.Closed,
     val consentId: UUID? = null,
     val status: String = "扫描电脑上的配对码开始"
@@ -114,8 +116,8 @@ internal class CompanionController(private val context: Context) {
         begin(pc, target, pairing = false)
     }
 
-    fun disconnect(directWifiOnly: Boolean = false) = dispatch {
-        if (directWifiOnly && current?.target?.wifi == null) return@dispatch
+    fun disconnect(idleDirectWifiOnly: Boolean = false) = dispatch {
+        if (idleDirectWifiOnly && (current?.target?.wifi == null || mic != null)) return@dispatch
         if (mic != null) finishMic(notifyPeer = true)
         disconnectLink()
         publish("已断开连接")
@@ -124,11 +126,9 @@ internal class CompanionController(private val context: Context) {
     fun forget(pcId: UUID) = dispatch {
         val remaining = devices.filterNot { it.id == pcId }
         if (remaining.size == devices.size) return@dispatch
-        if (current?.pc?.id == pcId) {
+        if (snapshot.pcId == pcId) {
             if (mic != null) finishMic(notifyPeer = true)
             disconnectLink()
-        } else if (current == null) {
-            generation++
         }
         try {
             bindings.save(remaining)
@@ -238,9 +238,15 @@ internal class CompanionController(private val context: Context) {
         val connection = Connection(++generation, pc, target, pairing, attempt)
         val listener = object : LinkListener {
             override fun progress(status: String) = dispatch {
-                if (current === connection && linkPhase == LinkPhase.Connecting) {
-                    connection.lastReceived = SystemClock.elapsedRealtime()
+                if (current === connection && linkPhase == LinkPhase.JoiningWifi) {
                     publish(status)
+                }
+            }
+            override fun networkReady() = dispatch {
+                if (current === connection && linkPhase == LinkPhase.JoiningWifi) {
+                    linkPhase = LinkPhase.Connecting
+                    connection.lastReceived = SystemClock.elapsedRealtime()
+                    publish("已加入直连 Wi-Fi，正在连接电脑")
                 }
             }
             override fun connected() = dispatch {
@@ -252,12 +258,20 @@ internal class CompanionController(private val context: Context) {
                         receive(connection, message)
                         connection.lastReceived = SystemClock.elapsedRealtime()
                     } catch (error: Exception) {
-                        fail(connection, error.message?.take(100) ?: "连接协议无效", retry = false)
+                        val reason = if (linkPhase == LinkPhase.Authenticating) {
+                            authenticationFailure(connection)
+                        } else {
+                            error.message?.take(100) ?: "连接协议无效"
+                        }
+                        fail(connection, reason, retry = false)
                     }
                 }
             }
             override fun ended(reason: String) = dispatch {
-                if (current === connection) fail(connection, reason)
+                if (current === connection) {
+                    val authenticating = linkPhase == LinkPhase.Authenticating
+                    fail(connection, if (authenticating) authenticationFailure(connection) else reason)
+                }
             }
         }
         connection.link = when (target.transport) {
@@ -265,8 +279,12 @@ internal class CompanionController(private val context: Context) {
             Transport.Lan -> if (target.wifi == null) LanLink(target, listener) else DirectWifiLink(context, target, listener)
         }
         current = connection
-        linkPhase = LinkPhase.Connecting
-        publish(if (attempt == 0) "正在连接 ${pc.name}" else "正在重新连接 ${pc.name}")
+        linkPhase = if (target.wifi == null) LinkPhase.Connecting else LinkPhase.JoiningWifi
+        publish(when {
+            target.wifi != null -> "正在向系统请求加入电脑的直连 Wi-Fi"
+            attempt == 0 -> "正在连接 ${pc.name}"
+            else -> "正在重新连接 ${pc.name}"
+        })
         connection.link.open()
     }
 
@@ -329,7 +347,12 @@ internal class CompanionController(private val context: Context) {
                 targets = connection.pc.targets.filter { it.transport != connection.target.transport } + connection.target
             )
             val updated = devices.filterNot { it.id == saved.id } + saved
-            bindings.save(updated)
+            try {
+                bindings.save(updated)
+            } catch (_: Exception) {
+                fail(connection, "电脑已通过验证，但手机无法安全保存绑定。请检查应用存储和 Android Keystore 是否可用。", retry = false)
+                return
+            }
             devices = updated
         }
         connection.attempt = 0
@@ -339,6 +362,12 @@ internal class CompanionController(private val context: Context) {
 
     private fun proof(connection: Connection, role: String, nonce: String): ByteArray =
         Wire.proof(connection.pc.secret, role, connection.pc.id, bindings.phoneId, connection.clientNonce, nonce)
+
+    private fun authenticationFailure(connection: Connection): String = if (connection.pairing) {
+        "配对验证未完成。请扫描电脑上新生成的配对码。"
+    } else {
+        "电脑未通过已存绑定的验证。请在电脑上重新生成配对码。"
+    }
 
     private fun requestMic(message: Incoming) {
         val id = Wire.uuid(message.payload.getString("sessionId"))
@@ -397,24 +426,55 @@ internal class CompanionController(private val context: Context) {
 
     private fun expireHeartbeat() {
         val connection = current ?: return
-        val directJoin = connection.target.wifi != null && linkPhase == LinkPhase.Connecting
+        val directJoin = linkPhase == LinkPhase.JoiningWifi
         val timeout = if (directJoin) DirectWifiLink.requestTimeoutMs + 10_000L else 14_000L
         if (SystemClock.elapsedRealtime() - connection.lastReceived > timeout) {
-            fail(connection, if (directJoin) "等待直连 Wi-Fi 超时，请重新连接" else "与电脑的连接已超时")
+            val reason = when (linkPhase) {
+                LinkPhase.JoiningWifi -> "系统迟迟未提供可连接电脑的 IPv4 路由。请确认已在系统提示中加入直连 Wi-Fi，再重新扫码。"
+                LinkPhase.Connecting -> when {
+                    connection.target.wifi != null -> "连接电脑超时。请确认电脑的 Wi-Fi 直连仍在运行，并检查 Windows 防火墙。"
+                    connection.target.transport == Transport.Bluetooth -> "连接电脑超时。请检查系统蓝牙配对，并确认电脑上的 BlueEar 正在运行。"
+                    else -> "连接电脑超时。请确认手机与电脑在同一个局域网，并检查 Windows 防火墙。"
+                }
+                LinkPhase.Authenticating -> authenticationFailure(connection)
+                else -> "与电脑的连接已超时"
+            }
+            fail(connection, reason)
         }
     }
 
     private fun fail(connection: Connection, reason: String, retry: Boolean = true) {
         val saved = devices.firstOrNull { it.id == connection.pc.id }
-        val canRetry = retry && connection.target.wifi == null &&
-            (!connection.pairing || linkPhase == LinkPhase.Ready) && connection.attempt < 3
+            ?.takeIf { !connection.pairing || linkPhase == LinkPhase.Ready }
+        val authenticating = linkPhase == LinkPhase.Authenticating
+        val canRetry = retry && (!authenticating || saved != null && connection.target.wifi == null)
+        val phaseNote = when (linkPhase) {
+            LinkPhase.JoiningWifi -> "入网阶段"
+            LinkPhase.Connecting -> "连接阶段"
+            LinkPhase.Authenticating -> "验证阶段"
+            else -> null
+        }
+        val detail = if (phaseNote == null) reason else "$phaseNote · $reason"
         disconnectLink()
-        publish(reason)
-        if (canRetry && saved != null) {
+        if (canRetry && saved != null && connection.target.wifi == null && connection.attempt < 3) {
+            linkPhase = LinkPhase.Connecting
+            val retryStatus = if (authenticating) "验证尚未完成 · 正在重试" else "$detail · 正在重试"
+            publish(retryStatus, connection)
             val ticket = generation
             actor.schedule({
-                if (ticket == generation && current == null) begin(saved, connection.target, pairing = false, connection.attempt + 1)
+                if (ticket == generation && current == null) {
+                    val binding = devices.firstOrNull { it.id == saved.id }
+                    if (binding == null) {
+                        linkPhase = LinkPhase.Idle
+                        publish("已在手机上解除绑定")
+                    } else {
+                        begin(binding, connection.target, pairing = false, connection.attempt + 1)
+                    }
+                }
             }, 1L shl connection.attempt, TimeUnit.SECONDS)
+        } else {
+            linkPhase = LinkPhase.Failed
+            publish(detail, connection, canRetryConnection = canRetry, retrySaved = saved != null)
         }
     }
 
@@ -448,17 +508,24 @@ internal class CompanionController(private val context: Context) {
         actor.execute(action)
     }
 
-    private fun publish(status: String) {
-        val connection = current
+    private fun publish(
+        status: String,
+        previous: Connection? = null,
+        canRetryConnection: Boolean = false,
+        retrySaved: Boolean = false
+    ) {
+        val connection = current ?: previous
         val state = CompanionState(
             pcs = devices.map {
                 Computer(it.id, it.name, it.targets.map(Target::transport), it.targets.any { target -> target.wifi != null })
             },
-            active = connection?.pc?.id,
+            pcId = connection?.pc?.id,
             pcName = connection?.pc?.name,
             transport = connection?.target?.transport,
             directWifi = connection?.target?.wifi != null,
             linkPhase = linkPhase,
+            canRetryConnection = canRetryConnection,
+            retrySaved = retrySaved,
             micPhase = micPhase,
             consentId = mic?.localToken?.takeIf { micPhase == MicPhase.Pending },
             status = status

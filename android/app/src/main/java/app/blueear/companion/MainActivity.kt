@@ -17,7 +17,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -27,6 +26,8 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import com.journeyapps.barcodescanner.ScanContract
@@ -43,6 +44,7 @@ internal class PairingUiState : ViewModel() {
     var bluetoothCode: PairCode? = null
     var pendingWifi: WifiConnectionAction? = null
     var readyWifi: WifiConnectionAction? = null
+    var lastNetworkCode: PairCode? = null
     var feedback = ""
 }
 
@@ -60,11 +62,14 @@ class MainActivity : ComponentActivity() {
     private val accentInk get() = shade("#FFFFFF", "#132451")
     private val readyInk get() = shade("#15583D", "#A1E3C3")
     private val readyBackground get() = shade("#E0F4E9", "#193A35")
+    private val errorInk get() = shade("#912931", "#FFB4BA")
+    private val errorBackground get() = shade("#FCE9EC", "#43232B")
 
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private lateinit var statusChip: TextView
     private lateinit var scanFeedback: TextView
+    private lateinit var retryConnection: Button
     private lateinit var micTitle: TextView
     private lateinit var micDetail: TextView
     private lateinit var accept: Button
@@ -166,7 +171,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) controller.disconnect(directWifiOnly = true)
+        if (isFinishing) controller.disconnect(idleDirectWifiOnly = true)
         super.onDestroy()
     }
 
@@ -174,11 +179,11 @@ class MainActivity : ComponentActivity() {
         val scroller = ScrollView(this).apply {
             isFillViewport = true
             setBackgroundColor(this@MainActivity.background)
-            setOnApplyWindowInsetsListener { view, insets ->
-                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-                insets
-            }
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(scroller) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
         }
         val content = vertical().apply { setPadding(dp(22), dp(22), dp(22), dp(26)) }
         scroller.addView(content, FrameLayout.LayoutParams(-1, -2))
@@ -206,6 +211,8 @@ class MainActivity : ComponentActivity() {
         }
         connection.addView(statusTitle, row(top = 9))
         connection.addView(statusDetail, row(top = 4))
+        retryConnection = action("重新连接", onPress = ::retryFailedConnection)
+        connection.addView(retryConnection, row(top = 8))
         connection.addView(action("扫描配对码", featured = true, onPress = ::scanQr), row(top = 13))
         scanFeedback = label("", 13, subdued).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -241,21 +248,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun render(next: CompanionState) {
+        val previousPhase = state.linkPhase
         state = next
         statusTitle.text = next.pcName ?: "连接电脑"
         val phase = when (next.linkPhase) {
             LinkPhase.Idle -> "未连接"
+            LinkPhase.JoiningWifi -> "正在入网"
             LinkPhase.Connecting -> "正在连接"
             LinkPhase.Authenticating -> "正在验证"
             LinkPhase.Ready -> "已连接"
+            LinkPhase.Failed -> "连接失败"
         }
         val transportTitle = if (next.directWifi) "Wi-Fi 直连" else next.transport?.title
         statusChip.text = listOfNotNull(phase, transportTitle).joinToString(" · ")
         val connected = next.linkPhase == LinkPhase.Ready
-        statusChip.setTextColor(if (connected) readyInk else accent)
-        statusChip.background = rounded(if (connected) readyBackground else background, 6)
+        val failed = next.linkPhase == LinkPhase.Failed
+        statusChip.setTextColor(if (failed) errorInk else if (connected) readyInk else accent)
+        statusChip.background = rounded(if (failed) errorBackground else if (connected) readyBackground else background, 6)
+        statusDetail.setTextColor(if (failed) errorInk else subdued)
         statusDetail.text = next.status
-        disconnect.setVisible(next.linkPhase != LinkPhase.Idle)
+        val hasRetry = if (next.retrySaved) {
+            next.pcs.any { it.id == next.pcId }
+        } else {
+            next.transport == Transport.Lan && pairingUi.lastNetworkCode?.pcId == next.pcId
+        }
+        retryConnection.setVisible(failed && next.canRetryConnection && hasRetry)
+        if ((connected && previousPhase != LinkPhase.Ready) || (failed && !next.canRetryConnection)) {
+            pairingUi.lastNetworkCode = null
+        }
+        disconnect.setVisible(!failed && next.linkPhase != LinkPhase.Idle)
         val microphone = next.micPhase
         micTitle.text = when (microphone) {
             MicPhase.Closed -> "麦克风已关闭"
@@ -268,7 +289,7 @@ class MainActivity : ComponentActivity() {
             MicPhase.Closed -> "收到电脑发出的请求后，可在这里确认开麦。"
             MicPhase.Pending -> "${next.pcName ?: "电脑"}想使用你的麦克风。"
             MicPhase.Starting -> "正在请求手机音频输入。"
-            MicPhase.Streaming -> "声音正在通过${transportTitle.orEmpty()}发送到 ${next.pcName}。"
+            MicPhase.Streaming -> "声音正在通过${transportTitle.orEmpty()}发送到 ${next.pcName}。手机媒体可继续通过系统蓝牙播放。"
             MicPhase.Muted -> "电脑当前收不到手机声音。"
         }
         accept.setVisible(microphone == MicPhase.Pending)
@@ -331,18 +352,12 @@ class MainActivity : ComponentActivity() {
             setPairFeedback("配对码无效。请扫描电脑上新生成的 BlueEar 二维码。")
             return
         }
+        pairingUi.lastNetworkCode = null
+        retryConnection.setVisible(false)
         when (code.transport) {
-            Transport.Lan -> {
-                val target = requireNotNull(code.lanTarget)
-                if (target.wifi == null) {
-                    setPairFeedback("")
-                    controller.pair(code, target)
-                } else {
-                    requestWifi(WifiConnectionAction.Pair(code))
-                }
-            }
+            Transport.Lan -> connectWithNetworkCode(code)
             Transport.Bluetooth -> {
-                if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+                if (hasBluetoothPermission()) {
                     selectBondedComputer(code)
                 } else {
                     pairingUi.bluetoothCode = code
@@ -396,11 +411,19 @@ class MainActivity : ComponentActivity() {
             }.show()
     }
 
-    private fun connectTo(computer: Computer) {
+    private fun retryFailedConnection() {
+        if (state.retrySaved) {
+            val computer = state.pcs.firstOrNull { it.id == state.pcId } ?: return
+            connectTo(computer, state.transport)
+        } else {
+            pairingUi.lastNetworkCode?.let(::connectWithNetworkCode)
+        }
+    }
+
+    private fun connectTo(computer: Computer, preferredTransport: Transport? = null) {
         val modes = computer.transports
         val connect: (Transport) -> Unit = { transport ->
-            if (transport == Transport.Bluetooth &&
-                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            if (transport == Transport.Bluetooth && !hasBluetoothPermission()) {
                 requestBondedConnect(computer)
             } else if (transport == Transport.Lan && computer.directWifi) {
                 requestWifi(WifiConnectionAction.Saved(computer.id))
@@ -409,7 +432,9 @@ class MainActivity : ComponentActivity() {
                 controller.connect(computer.id, transport)
             }
         }
-        if (modes.size == 1) {
+        if (preferredTransport != null) {
+            connect(preferredTransport)
+        } else if (modes.size == 1) {
             connect(modes.single())
         } else {
             AlertDialog.Builder(this).setTitle("连接方式")
@@ -463,6 +488,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasBluetoothPermission(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+        checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
     private fun hasWifiPermission(): Boolean {
         val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
             else Manifest.permission.ACCESS_FINE_LOCATION
@@ -484,11 +512,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startWifi(action: WifiConnectionAction) {
-        setPairFeedback("")
         when (action) {
-            is WifiConnectionAction.Pair -> controller.pair(action.code, requireNotNull(action.code.lanTarget))
-            is WifiConnectionAction.Saved -> controller.connect(action.pcId, Transport.Lan)
+            is WifiConnectionAction.Pair -> pairNetwork(action.code)
+            is WifiConnectionAction.Saved -> {
+                setPairFeedback("")
+                controller.connect(action.pcId, Transport.Lan)
+            }
         }
+    }
+
+    private fun connectWithNetworkCode(code: PairCode) {
+        if (requireNotNull(code.lanTarget).wifi != null) requestWifi(WifiConnectionAction.Pair(code))
+        else pairNetwork(code)
+    }
+
+    private fun pairNetwork(code: PairCode) {
+        pairingUi.lastNetworkCode = code
+        setPairFeedback("")
+        controller.pair(code, requireNotNull(code.lanTarget))
     }
 
     private fun setPairFeedback(message: String) {

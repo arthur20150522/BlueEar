@@ -7,10 +7,11 @@ import { writeFile } from "node:fs/promises";
 import { release } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { discardCableInstaller, openCableInstaller, prepareCableInstaller } from "./cable";
 import { NativeBridge, NativeError } from "./native";
-import { defaults, readSettings, saveSettings } from "./settings";
+import { defaults, readEffectProfile, readSettings, saveSettings } from "./settings";
 import {
-  channels, OUTPUT_EFFECTS_SETUP_BLOCK, type A2dpSnapshot, type BridgeRole, type Command, type DesktopSettings,
+  channels, DEFAULT_EFFECT_PROFILE, OUTPUT_EFFECTS_SETUP_BLOCK, type A2dpSnapshot, type BridgeRole, type Command, type DesktopSettings,
   type DesktopSnapshot, type MicrophoneSnapshot, type Pairing,
 } from "./shared";
 
@@ -19,6 +20,7 @@ const links = {
   bluetooth: "ms-settings:bluetooth",
   sound: "ms-settings:sound",
   cable: "https://vb-audio.com/Cable/",
+  apo: "https://sourceforge.net/projects/equalizerapo/",
 } as const;
 
 const snapshot: DesktopSnapshot = {
@@ -39,6 +41,8 @@ let trayKey = "";
 let quitting = false;
 let canQuit = false;
 let publishTimer: NodeJS.Timeout | undefined;
+let windowsPlaybackTimer: NodeJS.Timeout | undefined;
+let observingWindowsPlayback = false;
 let audioRouteChange = Promise.resolve();
 let settingsPath: string;
 const diagnostics: string[] = [];
@@ -89,6 +93,7 @@ function setNativeSnapshot(role: BridgeRole, value: unknown): void {
     diagnostic(role, "invalid_snapshot");
     return;
   }
+  updateCableStatus();
   publish();
 }
 
@@ -96,21 +101,23 @@ function setBridgeState(role: BridgeRole, state: DesktopSnapshot["bridges"][Brid
   snapshot.bridges[role] = state;
   if (state === "offline" && role === "a2dp") {
     snapshot.a2dp = {
-      ...snapshot.a2dp, revision: undefined, activeDeviceId: null, state: "idle",
+      ...snapshot.a2dp, revision: undefined, activeDeviceId: null, failedDeviceId: null, state: "idle", windowsPlayback: undefined,
       systemOutputId: undefined, systemOutputName: undefined,
-      boost: undefined, outputEffects: undefined, error: undefined,
+      sessionOutputId: undefined, connection: undefined, cable: undefined, boost: undefined, outputEffects: undefined, error: undefined,
     };
   }
   if (state === "offline" && role === "microphone") {
     const microphone = snapshot.microphone;
     snapshot.microphone = {
-      ...microphone, peers: microphone.peers.map((peer) => ({ ...peer, connected: false })),
+      ...microphone, peers: microphone.peers.map((peer) => ({ ...peer, connected: false, connectedAt: null, roundTripTimeMs: null, direct: false })),
       state: "idle", activePeerId: null, muted: false, level: 0, error: undefined,
       bluetoothAvailable: false, lanAvailable: false,
       directActive: microphone.directActive === undefined ? undefined : false,
+      pairing: undefined, stream: undefined, monitor: undefined,
     };
     snapshot.addresses = [];
   }
+  updateCableStatus();
   publish();
 }
 
@@ -147,6 +154,23 @@ async function refresh(): Promise<void> {
   publish();
 }
 
+async function observeWindowsPlayback(): Promise<void> {
+  if (observingWindowsPlayback || snapshot.bridges.a2dp !== "ready" || snapshot.a2dp.state === "connecting") return;
+  observingWindowsPlayback = true;
+  try {
+    const sources = await bridges.a2dp.request<NonNullable<A2dpSnapshot["windowsPlayback"]>>("playback.observe");
+    if (snapshot.bridges.a2dp !== "ready" || !Array.isArray(sources)) return;
+    if (JSON.stringify(sources) !== JSON.stringify(snapshot.a2dp.windowsPlayback)) {
+      snapshot.a2dp.windowsPlayback = sources;
+      publish();
+    }
+  } catch {
+    // Metering is independent of the ability to open the Bluetooth receiver.
+  } finally {
+    observingWindowsPlayback = false;
+  }
+}
+
 function renderTray(): void {
   if (!tray) return;
   const { a2dp, microphone } = snapshot;
@@ -171,7 +195,7 @@ function renderTray(): void {
   const items: MenuItemConstructorOptions[] = [
     { label: "打开 BlueEar", click: showWindow },
     { type: "separator" },
-    { label: mediaName ? "播放 · " + mediaName : "蓝牙播放未连接", enabled: false },
+    { label: mediaName ? "BlueEar 接收 · " + mediaName : "BlueEar 未接收蓝牙播放", enabled: false },
     { label: "切换播放设备", submenu: mediaOptions },
     {
       label: "停止蓝牙播放", enabled: usableMedia && !!a2dp.activeDeviceId,
@@ -236,6 +260,8 @@ async function exportDiagnostics(): Promise<boolean> {
       outputCount: snapshot.microphone.outputs.length, outputConfigured: !!snapshot.microphone.outputId,
       bluetoothAvailable: snapshot.microphone.bluetoothAvailable, lanAvailable: snapshot.microphone.lanAvailable,
       directActive: snapshot.microphone.directActive,
+      pairingStage: snapshot.microphone.pairing?.stage,
+      pairingFailure: snapshot.microphone.pairing?.failure,
     },
     events: diagnostics,
   };
@@ -254,9 +280,9 @@ function changeAudioRoute(change: () => Promise<void>): Promise<void> {
   return pending;
 }
 
-function sameCable(left: string | null, right: string | null): boolean {
+function sameCable(left: string | null | undefined, right: string | null | undefined): boolean {
   if (!left || !right) return false;
-  if (left === right) return true;
+  if (left.toLowerCase() === right.toLowerCase()) return true;
   const inputs = snapshot.a2dp.boost?.inputs;
   const leftGroup = inputs?.find((device) => device.id === left)?.group;
   const rightGroup = inputs?.find((device) => device.id === right)?.group;
@@ -270,9 +296,13 @@ function requireGain(value: unknown): number {
 }
 
 function assertMicCableAvailable(outputId: string | null): void {
-  const boost = snapshot.a2dp.boost;
+  const { a2dp } = snapshot;
+  const { boost } = a2dp;
   if (boost?.active && sameCable(boost.activeSourceId, outputId))
     throw new Error("这条虚拟音频线正在用于播放放大。请先关闭放大，或为手机麦克风选择另一条音频线。");
+  if (sameCable(a2dp.systemOutputId, outputId) ||
+      (a2dp.state === "connected" && sameCable(a2dp.sessionOutputId, outputId)))
+    throw new Error("这条虚拟音频线正在接收 Windows 或蓝牙播放。请切换播放输出，或为麦克风选择另一条线。");
 }
 
 function microphoneInUse(): boolean {
@@ -280,17 +310,70 @@ function microphoneInUse(): boolean {
   return state === "requesting" || state === "live" || state === "muted";
 }
 
-async function execute(command: Command): Promise<Pairing | boolean | void> {
+function updateCableStatus(): void {
+  const { a2dp, microphone } = snapshot;
+  const cable = a2dp.cable;
+  if (!cable) {
+    snapshot.cable = undefined;
+    return;
+  }
+  const isManaged = (id: string | null | undefined) => !!id && cable.endpoints.some(endpoint =>
+    endpoint.managed && endpoint.id.toLowerCase() === id.toLowerCase());
+  const inUse = (microphoneInUse() && isManaged(microphone.outputId)) ||
+    (!!a2dp.boost?.active && isManaged(a2dp.boost.activeSourceId)) ||
+    (a2dp.state === "connected" && isManaged(a2dp.sessionOutputId));
+  const isDefault = cable.endpoints.some(endpoint => endpoint.managed && endpoint.isDefault);
+  snapshot.cable = {
+    ...cable,
+    inUse,
+    removalBlock: inUse ? "请先停止正在使用 VB-CABLE 的蓝牙播放、增强或手机麦克风。" :
+      isDefault ? "请先在 Windows 声音设置中把默认输出或输入切换到其他设备。" : undefined,
+  };
+}
+
+async function checkCableInstaller(uninstall: boolean): Promise<void> {
+  await nativeCommand("a2dp", "list");
+  const cable = snapshot.cable;
+  if (!cable) throw new Error("无法读取 Windows 虚拟音频线状态，请重新检测。");
+  if (uninstall && !cable.installed) throw new Error("未检测到已注册的基础版 VB-CABLE 驱动。");
+  if (!uninstall && cable.installed) throw new Error("已检测到基础版 VB-CABLE 驱动。请重新检测端点状态。");
+  if (uninstall && cable.removalBlock) throw new Error(cable.removalBlock);
+}
+
+async function execute(command: Command): Promise<Pairing | { message: string } | boolean | void> {
   if (!command || typeof command !== "object") throw new Error("未知操作。");
   switch (command.type) {
     case "refresh":
       return refresh();
+    case "effects.set":
+      return changeAudioRoute(async () => {
+        const { role } = command;
+        const profile = readEffectProfile(command.profile);
+        if ((role !== "a2dp" && role !== "microphone") || !profile) throw new Error("无效的均衡器设置。");
+        const key = role === "a2dp" ? "playback" : "microphone";
+        const previous = snapshot.settings.effects ?? { playback: DEFAULT_EFFECT_PROFILE, microphone: DEFAULT_EFFECT_PROFILE };
+        const ready = snapshot.bridges[role] === "ready";
+        if (ready) await nativeCommand(role, "effects.set", profile);
+        try {
+          savePreferences({ ...snapshot.settings, effects: { ...previous, [key]: profile } });
+        } catch (error) {
+          if (ready) await nativeCommand(role, "effects.set", previous[key]).catch(() => {});
+          throw error;
+        }
+      });
     case "a2dp.connect":
-      return nativeCommand("a2dp", "connect", { deviceId: requireKnownId(command.deviceId, snapshot.a2dp.devices) });
+      return changeAudioRoute(async () => {
+        if (microphoneInUse()) {
+          await nativeCommand("a2dp", "list");
+          if (sameCable(snapshot.a2dp.systemOutputId, snapshot.microphone.outputId))
+            throw new Error("Windows 默认输出正在用于手机麦克风。开始接收前，请在声音设置中选择其他播放设备。");
+        }
+        return nativeCommand("a2dp", "connect", { deviceId: requireKnownId(command.deviceId, snapshot.a2dp.devices) });
+      });
     case "a2dp.disconnect":
       return nativeCommand("a2dp", "disconnect");
     case "a2dp.boost.start":
-      return changeAudioRoute(() => {
+      return changeAudioRoute(async () => {
         const boost = snapshot.a2dp.boost;
         if (!boost || snapshot.a2dp.state !== "connected") throw new Error("请先开始接收蓝牙播放。");
         const sourceId = requireKnownId(command.sourceId, boost.inputs);
@@ -298,6 +381,8 @@ async function execute(command: Command): Promise<Pairing | boolean | void> {
         const outputId = requireKnownId(command.outputId, boost.outputs);
         if (microphoneInUse() && sameCable(sourceId, snapshot.microphone.outputId))
           throw new Error("这条虚拟音频线正在用于手机麦克风。请先关闭麦克风，或选择另一条音频线。");
+        const profile = snapshot.settings.effects?.playback;
+        if (profile?.enabled) await nativeCommand("a2dp", "effects.set", profile);
         return nativeCommand("a2dp", "boost.start", { sourceId, outputId, gainDb: requireGain(command.gainDb) });
       });
     case "a2dp.boost.gain":
@@ -318,10 +403,33 @@ async function execute(command: Command): Promise<Pairing | boolean | void> {
     case "outputEffects.copySetup":
       clipboard.writeText(OUTPUT_EFFECTS_SETUP_BLOCK);
       return;
+    case "outputEffects.openSelector":
+      return nativeCommand("a2dp", "outputEffects.openSelector");
+    case "cable.install":
+    case "cable.uninstall": {
+      const uninstall = command.type === "cable.uninstall";
+      await checkCableInstaller(uninstall);
+      const directory = await prepareCableInstaller();
+      try {
+        await changeAudioRoute(async () => {
+          await checkCableInstaller(uninstall);
+          await openCableInstaller(directory);
+        });
+      } catch (error) {
+        await discardCableInstaller(directory);
+        throw error;
+      }
+      const action = uninstall ? "Remove Driver" : "Install Driver";
+      return { message: `已打开官方安装器。请选择 ${action}，完成后重启 Windows 再重新检测。` };
+    }
     case "mic.request":
-      return changeAudioRoute(() => {
+      return changeAudioRoute(async () => {
+        if (snapshot.bridges.a2dp === "ready") await nativeCommand("a2dp", "list");
         assertMicCableAvailable(snapshot.microphone.outputId);
-        return nativeCommand("microphone", "mic.request", { peerId: requireKnownId(command.peerId, snapshot.microphone.peers) });
+        const peerId = requireKnownId(command.peerId, snapshot.microphone.peers);
+        const profile = snapshot.settings.effects?.microphone;
+        if (profile?.enabled) await nativeCommand("microphone", "effects.set", profile);
+        return nativeCommand("microphone", "mic.request", { peerId });
       });
     case "mic.mute":
       if (typeof command.muted !== "boolean") throw new Error("无效的静音状态。");
@@ -339,10 +447,18 @@ async function execute(command: Command): Promise<Pairing | boolean | void> {
       return;
     }
     case "output.set":
-      return changeAudioRoute(() => {
-        const id = requireKnownId(command.id, snapshot.microphone.outputs);
-        if (microphoneInUse()) assertMicCableAvailable(id);
+      return changeAudioRoute(async () => {
+        const id = command.id === null ? null : requireKnownId(command.id, snapshot.microphone.outputs);
+        if (id && microphoneInUse()) {
+          if (snapshot.bridges.a2dp === "ready") await nativeCommand("a2dp", "list");
+          assertMicCableAvailable(id);
+        }
         return nativeCommand("microphone", "output.set", { id });
+      });
+    case "monitor.set":
+      return changeAudioRoute(() => {
+        const id = command.id === null ? null : requireKnownId(command.id, snapshot.microphone.monitor?.outputs ?? []);
+        return nativeCommand("microphone", "monitor.set", { id });
       });
     case "pair.create": {
       if (command.transport !== "lan" && command.transport !== "bluetooth" && command.transport !== "direct")
@@ -383,7 +499,8 @@ async function execute(command: Command): Promise<Pairing | boolean | void> {
       return;
     }
     case "preferences.set": {
-      if (command.preferredTransport !== undefined && command.preferredTransport !== "bluetooth" && command.preferredTransport !== "lan")
+      if (command.preferredTransport !== undefined && command.preferredTransport !== "bluetooth"
+        && command.preferredTransport !== "lan" && command.preferredTransport !== "direct")
         throw new Error("无效的连接方式。");
       if (command.closeToTray !== undefined && typeof command.closeToTray !== "boolean")
         throw new Error("无效的托盘设置。");
@@ -457,6 +574,7 @@ if (!app.requestSingleInstanceLock()) {
     if (quitting) return;
     quitting = true;
     clearTimeout(publishTimer);
+    clearInterval(windowsPlaybackTimer);
     void Promise.all(roles.map((role) => bridges[role].stop())).finally(() => {
       canQuit = true;
       app.quit();
@@ -476,5 +594,6 @@ if (!app.requestSingleInstanceLock()) {
     renderTray();
     createWindow();
     for (const role of roles) bridges[role].start();
+    windowsPlaybackTimer = setInterval(() => { void observeWindowsPlayback(); }, 1_000);
   });
 }

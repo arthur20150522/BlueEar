@@ -1,13 +1,16 @@
 package app.blueear.companion
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.InetAddresses
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.SystemClock
+import java.net.Inet4Address
+import java.net.URI
 
 internal class DirectWifiLink(
     private val context: Context,
@@ -16,6 +19,8 @@ internal class DirectWifiLink(
 ) : CompanionLink {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private val wifi = requireNotNull(target.wifi)
+    private val pcAddress = runCatching { InetAddresses.parseNumericAddress(URI(target.address).host) }
+        .getOrNull() as? Inet4Address
     private val gate = Any()
     private var closed = false
     private var registered = false
@@ -25,25 +30,41 @@ internal class DirectWifiLink(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val link = synchronized(gate) {
+            synchronized(gate) {
                 if (closed || this@DirectWifiLink.network != null) return
                 this@DirectWifiLink.network = network
+            }
+            listener.progress("已连接直连 Wi-Fi，正在等待手机取得网络地址")
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            val destination = pcAddress ?: return
+            val routable = try {
+                properties.linkAddresses.any { it.address is Inet4Address } &&
+                    properties.routes.any { it.matches(destination) }
+            } catch (_: RuntimeException) {
+                end("系统无法读取直连 Wi-Fi 的 IPv4 路由，请重新扫码。")
+                return
+            }
+            if (!routable) return
+            val link = synchronized(gate) {
+                if (closed || this@DirectWifiLink.network != network || delegate != null) return
                 LanLink(target, object : LinkListener {
                     override fun connected() = listener.connected()
                     override fun received(message: Incoming) = listener.received(message)
                     override fun ended(reason: String) = end(reason)
                 }, network).also { delegate = it }
             }
-            listener.progress("已加入直连 Wi-Fi，正在连接电脑")
+            listener.networkReady()
             link.open()
         }
 
         override fun onUnavailable() {
             val expired = synchronized(gate) { SystemClock.elapsedRealtime() - startedAt >= requestTimeoutMs - 500L }
             end(if (expired) {
-                "等待加入直连 Wi-Fi 超时。请确认电脑的直连已启动，并在系统弹窗中完成确认。"
+                "等待加入直连 Wi-Fi 超时。请确认电脑仍开着原来的直连，再在系统弹窗确认。电脑重开直连后，请扫描新配对码。"
             } else {
-                "系统未建立直连 Wi-Fi。请确认系统提示。如果卓易通始终未显示提示，需要验证其 Android Wi-Fi 接口兼容性。"
+                "系统未加入直连 Wi-Fi。请重新连接并确认系统提示。卓易通如果一直没有提示，可在电脑上改用局域网或纯蓝牙。"
             })
         }
 
@@ -56,8 +77,12 @@ internal class DirectWifiLink(
 
     override fun open() {
         val service = manager
-        if (service == null || !context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI)) {
+        if (service == null) {
             end(unsupported)
+            return
+        }
+        if (pcAddress == null) {
+            end("直连配对码缺少有效的电脑 IPv4 地址，请在电脑上重新生成。")
             return
         }
         try {

@@ -1,5 +1,7 @@
 using System.Text.Json;
 using NAudio.CoreAudioApi;
+using NAudio.Wave;
+using Windows.Devices.Bluetooth;
 using Windows.Devices.Enumeration;
 using Windows.Media.Audio;
 
@@ -8,24 +10,38 @@ namespace BlueEar.Native;
 internal sealed class A2dpRole : IBridgeRole
 {
     private sealed record PlaybackDevice(string Id, string Name);
+    private sealed record OutputMixFormat(int SampleRate, int Channels, int BitsPerSample, string Encoding, int BytesPerSecond);
+    private sealed record SessionOutput(string Id, string Name, OutputMixFormat? MixFormat);
+    private sealed record ConnectionDetails(string Protocol, DateTimeOffset ConnectedAt, string? DeviceAddress, SessionOutput? Output);
+    private const string DeviceAddressProperty = "System.Devices.Aep.DeviceAddress";
+    private const string ContainerIdProperty = "System.Devices.ContainerId";
 
     private sealed record Snapshot(
         IReadOnlyList<PlaybackDevice> Devices,
         string? ActiveDeviceId,
+        string? FailedDeviceId,
         string State,
         string? Error,
         string? SystemOutputId,
         string? SystemOutputName,
+        string? SessionOutputId,
         long Revision,
         PlaybackBoostSnapshot Boost,
-        OutputEffectsSnapshot OutputEffects);
+        OutputEffectsSnapshot OutputEffects,
+        CableStatus? Cable,
+        ConnectionDetails? Connection,
+        WindowsPlaybackSource[] WindowsPlayback);
 
-    private sealed class Session(AudioPlaybackConnection connection)
+    private sealed class Session(AudioPlaybackConnection connection, string deviceId)
     {
         internal AudioPlaybackConnection Connection { get; } = connection;
+        internal string DeviceId { get; } = deviceId;
         internal TaskCompletionSource Opened { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Started { get; set; }
-        internal string? OpenedRenderId { get; set; }
+        internal DateTimeOffset ConnectedAt { get; set; }
+        internal string? DeviceAddress { get; set; }
+        internal SessionOutput? Output { get; set; }
+        internal string? OpenedRenderId => Output?.Id;
     }
 
     private readonly Action<string, object> _emit;
@@ -34,8 +50,11 @@ internal sealed class A2dpRole : IBridgeRole
     private readonly IOutputEffectsProvider _outputEffects = new EqualizerApoOutputEffects();
     private readonly object _stateGate = new();
     private readonly Dictionary<string, DeviceInformation> _devices = [];
+    private readonly WindowsPlaybackTelemetry _playbackTelemetry = new();
+    private WindowsPlaybackSource[] _windowsPlayback = [];
     private Session? _session;
     private string? _activeDeviceId;
+    private string? _failedDeviceId;
     private string _state = "idle";
     private string? _error;
     private long _revision;
@@ -44,7 +63,7 @@ internal sealed class A2dpRole : IBridgeRole
     internal A2dpRole(Action<string, object> emit)
     {
         _emit = emit;
-        _watcher = DeviceInformation.CreateWatcher(AudioPlaybackConnection.GetDeviceSelector());
+        _watcher = DeviceInformation.CreateWatcher(AudioPlaybackConnection.GetDeviceSelector(), [DeviceAddressProperty, ContainerIdProperty]);
         _watcher.Added += OnAdded;
         _watcher.Updated += OnUpdated;
         _watcher.Removed += OnRemoved;
@@ -62,7 +81,19 @@ internal sealed class A2dpRole : IBridgeRole
             case "list":
                 EnsureWatcherStarted();
                 _boost.Refresh();
-                return Latest();
+                lock (_stateGate)
+                {
+                    if (_state == "connected" && _session is { Output: { } output } session)
+                        session.Output = output with { MixFormat = ReadMixFormat(output.Id) };
+                    return LatestLocked();
+                }
+            case "playback.observe":
+                var playback = _playbackTelemetry.Sample();
+                lock (_stateGate)
+                {
+                    _windowsPlayback = playback;
+                    return playback;
+                }
             case "boost.start":
                 return StartBoost(args);
             case "boost.gain":
@@ -77,8 +108,17 @@ internal sealed class A2dpRole : IBridgeRole
                     _boost.Stop();
                     return PublishLatestLocked();
                 }
+            case "effects.set":
+                lock (_stateGate)
+                {
+                    _boost.SetEffects(AudioEffectProfile.Read(args));
+                    return LatestLocked();
+                }
             case "outputEffects.apply":
                 return ApplyOutputEffects(args);
+            case "outputEffects.openSelector":
+                _outputEffects.OpenDeviceSelector();
+                return Latest();
             case "connect":
                 if (!args.TryGetProperty("deviceId", out var value) || value.ValueKind != JsonValueKind.String ||
                     string.IsNullOrWhiteSpace(value.GetString()))
@@ -92,7 +132,11 @@ internal sealed class A2dpRole : IBridgeRole
                 }
                 catch (Exception exception)
                 {
-                    return SetState("failed", error: $"关闭蓝牙连接失败。{exception.Message}");
+                    lock (_stateGate)
+                    {
+                        ChangeState("failed", _activeDeviceId, $"关闭蓝牙连接失败。{exception.Message}");
+                        return PublishLatestLocked();
+                    }
                 }
             default:
                 throw new BridgeException("unknown_method", "未知的蓝牙播放命令");
@@ -187,6 +231,7 @@ internal sealed class A2dpRole : IBridgeRole
                         _error = _state == "connected"
                             ? $"切换失败，已恢复原设备。{failure}"
                             : $"切换失败，原设备也未能保持连接。{failure}";
+                        _failedDeviceId = id;
                         return PublishLatestLocked();
                     }
                 }
@@ -200,7 +245,7 @@ internal sealed class A2dpRole : IBridgeRole
                 }
             }
 
-            return SetState("failed", error: failure);
+            return SetState("failed", id, failure);
         }
     }
 
@@ -209,7 +254,7 @@ internal sealed class A2dpRole : IBridgeRole
         SetState("connecting", id);
         var connection = AudioPlaybackConnection.TryCreateFromId(id)
             ?? throw new BridgeException("device_unavailable", "Windows 无法为该设备创建播放连接");
-        var session = new Session(connection);
+        var session = new Session(connection, id);
         lock (_stateGate)
         {
             _session = session;
@@ -238,17 +283,29 @@ internal sealed class A2dpRole : IBridgeRole
             session.Opened.TrySetResult();
         await session.Opened.Task.WaitAsync(deadline.Token);
 
+        Guid? sourceContainer = null;
         lock (_stateGate)
         {
             deadline.Token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(_session, session) || connection.State != AudioPlaybackConnectionState.Opened)
                 throw new BridgeException("a2dp_open_failed", "蓝牙播放连接在打开时中断，可重新连接");
-            var openedRenderId = SystemOutput().Id;
-            if (StringComparer.OrdinalIgnoreCase.Equals(startingRenderId, openedRenderId))
-                session.OpenedRenderId = openedRenderId;
+            var openedOutput = SystemOutput();
+            session.ConnectedAt = DateTimeOffset.UtcNow;
+            if (openedOutput.Id is { } renderId && openedOutput.Name is { } renderName
+                && StringComparer.OrdinalIgnoreCase.Equals(startingRenderId, renderId))
+                session.Output = new(renderId, renderName, ReadMixFormat(renderId));
+            if (_devices.TryGetValue(id, out var source))
+            {
+                session.DeviceAddress = SourceAddress(source);
+                if (session.DeviceAddress is null && source.Properties.TryGetValue(ContainerIdProperty, out var container)
+                    && container is Guid containerId && containerId != Guid.Empty)
+                    sourceContainer = containerId;
+            }
             ChangeState("connected", id);
             PublishLatestLocked();
         }
+        if (sourceContainer is { } lookupContainer)
+            _ = ResolveSourceAddressAsync(session, lookupContainer);
     }
 
     private void OnConnectionStateChanged(AudioPlaybackConnection sender, object args)
@@ -259,10 +316,24 @@ internal sealed class A2dpRole : IBridgeRole
                 return;
             var state = sender.State;
             if (state == AudioPlaybackConnectionState.Opened)
+            {
                 session.Opened.TrySetResult();
+                if (_state == "failed" && _failedDeviceId == session.DeviceId && session.ConnectedAt != default
+                    && _devices.ContainsKey(session.DeviceId))
+                {
+                    // The same WinRT connection reopened. Its render route may have changed while closed.
+                    var output = SystemOutput();
+                    session.ConnectedAt = DateTimeOffset.UtcNow;
+                    session.Output = session.Output is { } previous
+                        && StringComparer.OrdinalIgnoreCase.Equals(previous.Id, output.Id) && output.Name is { } name
+                        ? new(previous.Id, name, ReadMixFormat(previous.Id)) : null;
+                    ChangeState("connected", session.DeviceId);
+                    PublishLatestLocked();
+                }
+            }
             else if (state == AudioPlaybackConnectionState.Closed && _state == "connected")
             {
-                ChangeState("failed", error: "蓝牙播放连接已中断，可重新连接");
+                ChangeState("failed", session.DeviceId, "蓝牙播放连接已中断，可重新连接");
                 PublishLatestLocked();
             }
         }
@@ -332,7 +403,7 @@ internal sealed class A2dpRole : IBridgeRole
         {
             _devices.Remove(update.Id);
             if (_activeDeviceId == update.Id && _state == "connected")
-                ChangeState("failed", error: "蓝牙播放设备已离线");
+                ChangeState("failed", update.Id, "蓝牙播放设备已离线");
             PublishLatestLocked();
         }
     }
@@ -361,7 +432,8 @@ internal sealed class A2dpRole : IBridgeRole
         if (_state == "connected" && (state != "connected" || _activeDeviceId != id))
             _boost.Stop();
         _state = state;
-        _activeDeviceId = id;
+        _activeDeviceId = state == "failed" ? null : id;
+        _failedDeviceId = state == "failed" ? id : null;
         _error = error;
     }
 
@@ -383,13 +455,85 @@ internal sealed class A2dpRole : IBridgeRole
                 .OrderBy(device => device.Name, StringComparer.CurrentCultureIgnoreCase)
                 .ToArray(),
             _activeDeviceId,
+            _failedDeviceId,
             _state,
             _error,
             systemOutput.Id,
             systemOutput.Name,
+            _session?.OpenedRenderId,
             _revision,
             boost,
-            _outputEffects.Snapshot(boost.Outputs));
+            _outputEffects.Snapshot(boost.Outputs),
+            CableStatusOrNull(),
+            _state == "connected" && _session is { } session
+                ? new("A2DP", session.ConnectedAt, session.DeviceAddress, session.Output) : null,
+            _windowsPlayback);
+    }
+
+    private async Task ResolveSourceAddressAsync(Session session, Guid containerId)
+    {
+        try
+        {
+            // A2DP enumerates device interfaces. Address is normally stored on the associated Bluetooth AEP.
+            var paired = BluetoothDevice.GetDeviceSelectorFromPairingState(true);
+            var selector = $"({paired}) AND System.Devices.Aep.ContainerId:=\"{containerId:B}\"";
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var devices = await DeviceInformation.FindAllAsync(selector, [DeviceAddressProperty],
+                DeviceInformationKind.AssociationEndpoint).AsTask(timeout.Token);
+            if (devices.Count != 1 || SourceAddress(devices[0]) is not { } address)
+                return;
+            lock (_stateGate)
+            {
+                if (_disposed || _state != "connected" || !ReferenceEquals(_session, session))
+                    return;
+                session.DeviceAddress = address;
+                PublishLatestLocked();
+            }
+        }
+        catch (Exception exception) when (exception is System.Runtime.InteropServices.COMException
+            or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static string? SourceAddress(DeviceInformation source)
+    {
+        if (!source.Properties.TryGetValue(DeviceAddressProperty, out var value) || value is not string address)
+            return null;
+        var digits = address.Replace(":", "").Replace("-", "");
+        return digits.Length == 12 && digits.All(Uri.IsHexDigit) ? address.ToUpperInvariant() : null;
+    }
+
+    private static OutputMixFormat? ReadMixFormat(string outputId)
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var output = enumerator.GetDevice(outputId);
+            using var client = output.AudioClient;
+            var format = client.MixFormat;
+            var encoding = format is WaveFormatExtensible extensible ? extensible.ToStandardWaveFormat().Encoding : format.Encoding;
+            return new(format.SampleRate, format.Channels, format.BitsPerSample, encoding switch
+            {
+                WaveFormatEncoding.Pcm => "pcm",
+                WaveFormatEncoding.IeeeFloat => "float",
+                _ => "unknown",
+            }, format.AverageBytesPerSecond);
+        }
+        catch (Exception exception) when (exception is System.Runtime.InteropServices.COMException
+            or InvalidOperationException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static CableStatus? CableStatusOrNull()
+    {
+        try { return AudioOutput.GetCableStatus(); }
+        catch (Exception exception) when (exception is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static (string? Id, string? Name) SystemOutput()

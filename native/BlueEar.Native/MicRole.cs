@@ -16,6 +16,8 @@ namespace BlueEar.Native;
 internal sealed class MicRole : IAsyncDisposable
 {
     private const int LanPort = 39231;
+    private const int MicSampleRate = 48_000;
+    private const int SamplesPerPacket = 960;
     private static readonly TimeSpan FrameTimeout = TimeSpan.FromSeconds(14);
     private static readonly TimeSpan ControlTimeout = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan ConsentTimeout = TimeSpan.FromSeconds(50);
@@ -33,8 +35,10 @@ internal sealed class MicRole : IAsyncDisposable
     private readonly Task _startup;
     private readonly Task _monitor;
     private PairWindow? _pair;
+    private PairingProgress? _pairing;
     private MicSession? _session;
     private IReadOnlyList<AudioEndpoint> _outputs = [];
+    private IReadOnlyList<AudioEndpoint> _monitorOutputs = [];
     private string? _outputId;
     private string? _error;
     private IReadOnlyList<AddressCandidate> _lanCandidates;
@@ -53,13 +57,16 @@ internal sealed class MicRole : IAsyncDisposable
         _store = new PeerStore(directory);
         try
         {
-            _outputs = _audio.List();
+            (_outputs, _monitorOutputs) = _audio.ListOutputs();
             if (_store.OutputId is { } stored && _outputs.Any(output => output.Id == stored))
+            {
+                _audio.Select(stored);
                 _outputId = stored;
+            }
         }
         catch (Exception ex)
         {
-            Log("enumerating virtual input", ex);
+            Log("enumerating microphone outputs", ex);
         }
         _lanCandidates = FindLanAddresses();
         _startup = StartDefaultsAsync();
@@ -78,6 +85,13 @@ internal sealed class MicRole : IAsyncDisposable
             case "output.set":
                 var value = args.GetProperty("id");
                 await SetOutputAsync(value.ValueKind == JsonValueKind.Null ? null : value.GetString());
+                break;
+            case "monitor.set":
+                var monitorId = args.GetProperty("id");
+                await SetMonitorAsync(monitorId.ValueKind == JsonValueKind.Null ? null : monitorId.GetString());
+                break;
+            case "effects.set":
+                _audio.SetEffects(AudioEffectProfile.Read(args));
                 break;
             case "pair.create":
                 return await CreatePairAsync(args, token);
@@ -113,14 +127,22 @@ internal sealed class MicRole : IAsyncDisposable
     {
         lock (_gate)
         {
-            var peers = _store.Peers.OrderBy(peer => peer.Name, StringComparer.CurrentCulture).Select(peer => new
+            var peers = _store.Peers.OrderBy(peer => peer.Name, StringComparer.CurrentCulture).Select(peer =>
             {
-                id = peer.Id,
-                name = peer.Name,
-                transport = _links.GetValueOrDefault(peer.Id)?.Transport ?? peer.Transport,
-                connected = _links.GetValueOrDefault(peer.Id)?.Ready ?? false,
+                var link = _links.GetValueOrDefault(peer.Id);
+                return new
+                {
+                    id = peer.Id,
+                    name = peer.Name,
+                    transport = link?.Transport ?? peer.Transport,
+                    direct = link?.Direct ?? false,
+                    connected = link?.Ready ?? false,
+                    connectedAt = link?.ConnectedAt,
+                    roundTripTimeMs = link?.RoundTripTimeMs,
+                };
             }).ToArray();
             var session = _session;
+            var rate = session?.Rate;
             return new
             {
                 peers,
@@ -129,13 +151,38 @@ internal sealed class MicRole : IAsyncDisposable
                 activePeerId = session?.Link.Id,
                 muted = session?.Muted ?? false,
                 level = session is { Accepted: true, Muted: false } ? _audio.Level : 0,
+                stream = session?.Accepted == true ? new
+                {
+                    codec = "Opus",
+                    sampleRate = MicSampleRate,
+                    channels = 1,
+                    packetDurationMs = SamplesPerPacket * 1000 / MicSampleRate,
+                    payloadBitrateBps = rate?.PayloadBitrateBps,
+                    framedBitrateBps = rate?.FramedBitrateBps,
+                    packetsPerSecond = rate?.PacketsPerSecond,
+                    windowSeconds = rate?.WindowSeconds,
+                } : null,
                 outputId = _outputId,
                 outputs = _outputs,
+                monitor = new
+                {
+                    outputs = _monitorOutputs,
+                    outputId = _audio.MonitorOutputId,
+                    active = session is { Accepted: true, Muted: false } && _audio.MonitorActive,
+                    error = _audio.MonitorError,
+                },
                 bluetoothAvailable = _rfcomm.IsListening,
                 lanAvailable = _lanCandidates.Count > 0,
                 directActive = _lanDirect && _wifiDirect.IsActive,
+                pairing = _pairing is { } pairing ? new
+                {
+                    id = pairing.Id,
+                    stage = pairing.Stage,
+                    failure = pairing.Failure,
+                    peerId = pairing.PeerId,
+                } : null,
                 addresses = _lanCandidates.Select(candidate => new { name = candidate.Name, address = candidate.Address.ToString() }).ToArray(),
-                error = _error,
+                error = _error ?? _audio.CableError,
             };
         }
     }
@@ -247,7 +294,11 @@ internal sealed class MicRole : IAsyncDisposable
     private object IssuePair(string transport, string? url = null, string? fingerprint = null, WifiDirectNetwork? direct = null)
     {
         var window = new PairWindow(transport, RandomNumberGenerator.GetBytes(32), DateTimeOffset.UtcNow.AddMinutes(2), direct is not null);
-        lock (_gate) _pair = window;
+        lock (_gate)
+        {
+            _pair = window;
+            _pairing = new(window.Id, window.Direct, "waiting");
+        }
         var qr = JsonSerializer.Serialize(new
         {
             type = "blueear-pair",
@@ -261,7 +312,7 @@ internal sealed class MicRole : IAsyncDisposable
             wifi = direct is null ? null : new { ssid = direct.Ssid, passphrase = direct.Passphrase },
         }, Protocol.Json);
         Publish();
-        return new { qr, expiresAt = window.ExpiresAt, transport };
+        return new { qr, expiresAt = window.ExpiresAt, transport, pairingId = window.Id };
     }
 
     private async Task RestoreLanAsync(AddressCandidate address, CancellationToken token)
@@ -307,7 +358,7 @@ internal sealed class MicRole : IAsyncDisposable
                 return;
             }
             using var socket = await context.WebSockets.AcceptWebSocketAsync();
-            await RunConnectionAsync(new WebSocketWireTransport(socket), "lan", context.RequestAborted);
+            await RunConnectionAsync(new WebSocketWireTransport(socket), "lan", context.RequestAborted, direct);
         });
         try
         {
@@ -352,6 +403,8 @@ internal sealed class MicRole : IAsyncDisposable
             direct = _lanDirect;
             if (_pair?.Direct == true)
                 _pair = null;
+            if (_pairing is { Direct: true, Stage: "waiting" or "authenticating" } pending)
+                _pairing = pending with { Stage = "failed", Failure = "host-stopped" };
             _lanRetryAfter = default;
         }
         try
@@ -411,7 +464,7 @@ internal sealed class MicRole : IAsyncDisposable
             || (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 169 && bytes[1] == 254);
     }
 
-    private async Task RunConnectionAsync(WireTransport wire, string transport, CancellationToken owner)
+    private async Task RunConnectionAsync(WireTransport wire, string transport, CancellationToken owner, bool direct = false)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(owner, _shutdown.Token);
         var token = lifetime.Token;
@@ -424,7 +477,7 @@ internal sealed class MicRole : IAsyncDisposable
             using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 handshake.CancelAfter(ControlTimeout + ControlTimeout);
-                link = await AuthenticateAsync(wire, transport, lifetime, handshake.Token);
+                link = await AuthenticateAsync(wire, transport, direct, lifetime, handshake.Token);
             }
             heartbeat = HeartbeatAsync(link);
             while (!token.IsCancellationRequested)
@@ -470,7 +523,7 @@ internal sealed class MicRole : IAsyncDisposable
         }
     }
 
-    private async Task<PeerLink> AuthenticateAsync(WireTransport wire, string transport, CancellationTokenSource lifetime, CancellationToken token)
+    private async Task<PeerLink> AuthenticateAsync(WireTransport wire, string transport, bool direct, CancellationTokenSource lifetime, CancellationToken token)
     {
         var hello = Protocol.ReadControl(await wire.ReadAsync(token));
         if (hello.Type != "hello")
@@ -489,10 +542,13 @@ internal sealed class MicRole : IAsyncDisposable
         {
             switch (hello.GetString("authType"))
             {
-                case "pair" when _pair is { } available && available.Transport == transport
+                case "pair" when _pair is { } available && available.Transport == transport && available.Direct == direct
                     && available.ExpiresAt > DateTimeOffset.UtcNow:
                     pair = available;
                     secret = available.Token;
+                    available.Handshakes++;
+                    if (_pairing is { } pending && pending.Id == available.Id)
+                        _pairing = pending with { Stage = "authenticating", Failure = null };
                     break;
                 case "resume" when _store.Find(peerId) is { } trusted:
                     previous = trusted;
@@ -503,66 +559,96 @@ internal sealed class MicRole : IAsyncDisposable
             }
         }
 
-        var pc = _store.PcId;
-        byte[] Mac(string role) => Protocol.Mac(secret, role, pc, peerId, clientNonce, serverNonce);
-        await wire.WriteAsync(Protocol.EncodeControl("challenge",
-            new { pcId = pc, serverNonce, proof = Protocol.EncodeSecret(Mac("server")) }), token);
-        var auth = Protocol.ReadControl(await wire.ReadAsync(token));
-        if (auth.Type != "auth" || !CryptographicOperations.FixedTimeEquals(Protocol.DecodeSecret(auth.GetString("proof")), Mac("client")))
-            throw new InvalidDataException("Invalid phone proof.");
+        try
+        {
+            if (pair is not null)
+                Publish();
 
-        var link = new PeerLink(peerId, transport, wire, lifetime);
-        PeerLink? old;
-        lock (_gate)
+            var pc = _store.PcId;
+            byte[] Mac(string role) => Protocol.Mac(secret, role, pc, peerId, clientNonce, serverNonce);
+            await wire.WriteAsync(Protocol.EncodeControl("challenge",
+                new { pcId = pc, serverNonce, proof = Protocol.EncodeSecret(Mac("server")) }), token);
+            var auth = Protocol.ReadControl(await wire.ReadAsync(token));
+            if (auth.Type != "auth" || !CryptographicOperations.FixedTimeEquals(Protocol.DecodeSecret(auth.GetString("proof")), Mac("client")))
+                throw new InvalidDataException("Invalid phone proof.");
+
+            var link = new PeerLink(peerId, transport, direct, wire, lifetime);
+            PeerLink? old;
+            lock (_gate)
+            {
+                if (pair is not null)
+                {
+                    if (!ReferenceEquals(_pair, pair) || pair.ExpiresAt <= DateTimeOffset.UtcNow)
+                        throw new InvalidDataException("The pairing code expired or has already been used.");
+                    _store.SavePeer(peerId, name, Mac("secret"), transport);
+                    _pair = null;
+                }
+                else if (!ReferenceEquals(previous, _store.Find(peerId)))
+                {
+                    throw new InvalidDataException("This phone's binding changed.");
+                }
+                old = _links.GetValueOrDefault(peerId);
+                if (old is not null && _session?.Link == old)
+                    DetachLocked("传输方式已切换，请重新开麦。");
+                _links[peerId] = link;
+            }
+            old?.Cancel();
+            try
+            {
+                await link.SendAsync("ready", new { pcId = pc }, token);
+                lock (_gate)
+                {
+                    if (_links.GetValueOrDefault(peerId) != link)
+                        throw new InvalidDataException("This phone's binding changed.");
+                    link.ConnectedAt = DateTimeOffset.UtcNow;
+                    if (pair is not null && _pairing is { Stage: "authenticating" } pending && pending.Id == pair.Id)
+                        _pairing = pending with { Stage = "connected", PeerId = peerId };
+                }
+            }
+            catch
+            {
+                lock (_gate)
+                {
+                    if (_links.GetValueOrDefault(peerId) == link)
+                        _links.Remove(peerId);
+                }
+                Publish();
+                throw;
+            }
+            Publish();
+            return link;
+        }
+        finally
         {
             if (pair is not null)
             {
-                if (!ReferenceEquals(_pair, pair) || pair.ExpiresAt <= DateTimeOffset.UtcNow)
-                    throw new InvalidDataException("The pairing code expired or has already been used.");
-                _store.SavePeer(peerId, name, Mac("secret"), transport);
-                _pair = null;
-            }
-            else if (!ReferenceEquals(previous, _store.Find(peerId)))
-            {
-                throw new InvalidDataException("This phone's binding changed.");
-            }
-            old = _links.GetValueOrDefault(peerId);
-            if (old is not null && _session?.Link == old)
-                DetachLocked("传输方式已切换，请重新开麦。");
-            _links[peerId] = link;
-        }
-        old?.Cancel();
-        try
-        {
-            await link.SendAsync("ready", new { pcId = pc }, token);
-            lock (_gate)
-            {
-                if (_links.GetValueOrDefault(peerId) != link)
-                    throw new InvalidDataException("This phone's binding changed.");
-                link.Ready = true;
+                bool failed = false;
+                lock (_gate)
+                {
+                    if (--pair.Handshakes == 0 && _pairing is { Stage: "authenticating" } pending && pending.Id == pair.Id)
+                    {
+                        _pairing = pending with { Stage = "failed", Failure = "handshake" };
+                        failed = true;
+                    }
+                }
+                if (failed)
+                    Publish();
             }
         }
-        catch
-        {
-            lock (_gate)
-            {
-                if (_links.GetValueOrDefault(peerId) == link)
-                    _links.Remove(peerId);
-            }
-            Publish();
-            throw;
-        }
-        Publish();
-        return link;
     }
 
-    private static async Task HeartbeatAsync(PeerLink link)
+    private async Task HeartbeatAsync(PeerLink link)
     {
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
             while (await timer.WaitForNextTickAsync(link.Token))
-                await link.SendAsync("ping", new { }, link.Token);
+            {
+                var requestId = Guid.NewGuid().ToString("D");
+                lock (_gate)
+                    link.PendingPing = (requestId, Stopwatch.GetTimestamp());
+                await link.SendAsync("ping", new { }, link.Token, requestId);
+            }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or System.Net.WebSockets.WebSocketException
             or ObjectDisposedException)
@@ -575,11 +661,21 @@ internal sealed class MicRole : IAsyncDisposable
     {
         if (message.Type == "ping")
         {
-            await link.SendAsync("pong", new { }, link.Token);
+            await link.SendAsync("pong", new { }, link.Token, message.RequestId);
             return;
         }
         if (message.Type == "pong")
+        {
+            lock (_gate)
+            {
+                if (link.PendingPing is { } ping && ping.Id == message.RequestId)
+                {
+                    link.RoundTripTimeMs = Stopwatch.GetElapsedTime(ping.SentAt).TotalMilliseconds;
+                    link.PendingPing = null;
+                }
+            }
             return;
+        }
         if (message.Type is not ("mic.accept" or "mic.decline" or "mic.mute" or "mic.stop"))
             throw new InvalidDataException("Unsupported client operation.");
 
@@ -593,6 +689,7 @@ internal sealed class MicRole : IAsyncDisposable
             {
                 case "mic.accept" when !current.Accepted:
                     current.Accepted = true;
+                    current.ResetRate();
                     break;
                 case "mic.decline" when !current.Accepted:
                     DetachLocked("手机拒绝开麦或无法获取麦克风。");
@@ -624,15 +721,16 @@ internal sealed class MicRole : IAsyncDisposable
             if (_session is not { Accepted: true, Muted: false } current || current.Link != link
                 || new Guid(frame.AsSpan(0, 16), bigEndian: true) != current.Id
                 || BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(16, 4)) != 1
-                || sampleIndex != sequence * 960UL
+                || sampleIndex != (ulong)sequence * SamplesPerPacket
                 || (current.LastSequence is { } previous && sequence <= previous))
                 return;
 
             current.LastSequence = sequence;
+            current.CountPacket(frame.Length - Protocol.AudioHeaderSize);
             current.FirstSample ??= sampleIndex;
             if (current.FirstFrameTime == 0)
                 current.FirstFrameTime = Stopwatch.GetTimestamp();
-            var age = Stopwatch.GetElapsedTime(current.FirstFrameTime).TotalSeconds - (sampleIndex - current.FirstSample.Value) / 48000d;
+            var age = Stopwatch.GetElapsedTime(current.FirstFrameTime).TotalSeconds - (sampleIndex - current.FirstSample.Value) / (double)MicSampleRate;
             var now = Stopwatch.GetTimestamp();
             var frameSpacing = current.LastFrameTime == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(current.LastFrameTime, now);
             current.LastFrameTime = now;
@@ -652,7 +750,7 @@ internal sealed class MicRole : IAsyncDisposable
             catch (Exception ex)
             {
                 Log("playing decoded microphone audio", ex);
-                stopped = DetachLocked("虚拟音频输出中断，请在设置中重新选择端点。");
+                stopped = DetachLocked(ex is BridgeException ? ex.Message : "手机麦克风音频中断，请重新开麦。");
             }
         }
         if (stopped is not null)
@@ -673,9 +771,9 @@ internal sealed class MicRole : IAsyncDisposable
                 throw new InvalidOperationException("请先关闭正在使用的手机麦克风。");
             if (!_links.TryGetValue(peerId, out var link) || !link.Ready)
                 throw new InvalidOperationException("手机伴侣尚未连接。");
-            if (_outputId is null || !_outputs.Any(endpoint => endpoint.Id == _outputId))
-                throw new InvalidOperationException("请先设置 Windows 虚拟音频线。");
-            _audio.Select(_outputId);
+            _audio.RetryOutputs();
+            if (!_audio.HasOutput)
+                throw new InvalidOperationException("请先选择虚拟音频线或本机试听设备。");
             _error = null;
             session = new MicSession(Guid.NewGuid(), link, DateTimeOffset.UtcNow + ConsentTimeout);
             _session = session;
@@ -762,13 +860,14 @@ internal sealed class MicRole : IAsyncDisposable
         session.FirstSample = null;
         session.FirstFrameTime = 0;
         session.LastFrameTime = 0;
+        session.ResetRate();
         if (muted) FlushOutputLocked();
     }
 
     private void FlushOutputLocked()
     {
         try { _audio.Flush(); }
-        catch (Exception ex) { Log("closing the virtual output", ex); }
+        catch (Exception ex) { Log("closing microphone outputs", ex); }
     }
 
     private static async Task TellStoppedAsync(MicSession? session)
@@ -791,7 +890,7 @@ internal sealed class MicRole : IAsyncDisposable
         MicSession? stopped;
         lock (_gate)
         {
-            _outputs = _audio.List();
+            (_outputs, _monitorOutputs) = _audio.ListOutputs();
             if (id is not null && !_outputs.Any(endpoint => endpoint.Id == id))
                 throw new InvalidOperationException("所选音频端点已不可用。");
             var oldId = _outputId;
@@ -803,7 +902,20 @@ internal sealed class MicRole : IAsyncDisposable
                 throw;
             }
             _outputId = id;
-            stopped = id is null ? DetachLocked(null) : null;
+            stopped = !_audio.HasOutput ? DetachLocked(null) : null;
+            _error = null;
+        }
+        await TellStoppedAsync(stopped);
+    }
+
+    private async Task SetMonitorAsync(string? id)
+    {
+        MicSession? stopped;
+        lock (_gate)
+        {
+            (_outputs, _monitorOutputs) = _audio.ListOutputs();
+            _audio.SelectMonitor(id);
+            stopped = !_audio.HasOutput ? DetachLocked(null) : null;
             _error = null;
         }
         await TellStoppedAsync(stopped);
@@ -814,14 +926,18 @@ internal sealed class MicRole : IAsyncDisposable
         MicSession? stopped = null;
         lock (_gate)
         {
-            _outputs = _audio.List();
-            if (_outputId is { } current && !_outputs.Any(endpoint => endpoint.Id == current))
+            (_outputs, _monitorOutputs) = _audio.ListOutputs();
+            var missingCable = _outputId is { } current && !_outputs.Any(endpoint => endpoint.Id == current);
+            var missingMonitor = _audio.MonitorOutputId is { } monitor && !_monitorOutputs.Any(endpoint => endpoint.Id == monitor);
+            if (missingCable)
             {
                 _outputId = null;
-                stopped = DetachLocked("已选虚拟音频端点不可用，请重新选择。");
-                try { _audio.Select(null); }
-                catch (Exception ex) { Log("clearing the missing virtual output", ex); }
+                _audio.Select(null, "虚拟音频线已断开，请重新选择。");
             }
+            if (missingMonitor)
+                _audio.SelectMonitor(null, "本机试听设备已断开，请重新选择。");
+            if ((missingCable || missingMonitor) && !_audio.HasOutput)
+                stopped = DetachLocked("手机麦克风的输出已断开，请重新选择。");
         }
         await TellStoppedAsync(stopped);
     }
@@ -841,8 +957,14 @@ internal sealed class MicRole : IAsyncDisposable
                     if (_session is { Accepted: false } current && current.Deadline <= DateTimeOffset.UtcNow)
                         timedOut = DetachLocked("等待手机确认超时。");
                     if (_pair is { } pair && pair.ExpiresAt <= DateTimeOffset.UtcNow)
+                    {
                         _pair = null;
-                    active = _session is { Accepted: true, Muted: false };
+                        if (_pairing is { Stage: "waiting" or "authenticating" } pending && pending.Id == pair.Id)
+                            _pairing = pending with { Stage = "failed", Failure = "expired" };
+                    }
+                    var streaming = _session is { Accepted: true, Muted: false } ? _session : null;
+                    streaming?.UpdateRate();
+                    active = streaming is not null;
                 }
                 var refresh = ++ticks % 10 == 0;
                 if (refresh)
@@ -911,7 +1033,13 @@ internal sealed class MicRole : IAsyncDisposable
     private static void Log(string operation, Exception ex) =>
         Console.Error.WriteLine($"[microphone] {operation}: {ex.GetType().Name}");
 
-    private sealed record PairWindow(string Transport, byte[] Token, DateTimeOffset ExpiresAt, bool Direct);
+    private sealed record PairWindow(string Transport, byte[] Token, DateTimeOffset ExpiresAt, bool Direct)
+    {
+        public Guid Id { get; } = Guid.NewGuid();
+        public int Handshakes { get; set; }
+    }
+
+    private sealed record PairingProgress(Guid Id, bool Direct, string Stage, string? Failure = null, Guid? PeerId = null);
 
     private sealed record AddressCandidate(string Name, IPAddress Address, int PrefixLength)
     {
@@ -926,8 +1054,14 @@ internal sealed class MicRole : IAsyncDisposable
         }
     }
 
+    private sealed record StreamRate(double PayloadBitrateBps, double FramedBitrateBps, double PacketsPerSecond, double WindowSeconds);
+
     private sealed class MicSession(Guid id, PeerLink link, DateTimeOffset deadline)
     {
+        private long _rateWindowStart;
+        private long _payloadBytes;
+        private long _packets;
+
         public Guid Id { get; } = id;
         public PeerLink Link { get; } = link;
         public DateTimeOffset Deadline { get; } = deadline;
@@ -937,22 +1071,54 @@ internal sealed class MicRole : IAsyncDisposable
         public ulong? FirstSample { get; set; }
         public long FirstFrameTime { get; set; }
         public long LastFrameTime { get; set; }
+        public StreamRate? Rate { get; private set; }
+
+        public void CountPacket(int payloadBytes)
+        {
+            _payloadBytes += payloadBytes;
+            _packets++;
+        }
+
+        public void UpdateRate()
+        {
+            var now = Stopwatch.GetTimestamp();
+            var seconds = Stopwatch.GetElapsedTime(_rateWindowStart, now).TotalSeconds;
+            if (seconds < 1)
+                return;
+            var framedBytes = _payloadBytes + _packets * (Protocol.HeaderSize + Protocol.AudioHeaderSize);
+            Rate = new(_payloadBytes * 8 / seconds, framedBytes * 8 / seconds, _packets / seconds, seconds);
+            _rateWindowStart = now;
+            _payloadBytes = 0;
+            _packets = 0;
+        }
+
+        public void ResetRate()
+        {
+            _rateWindowStart = Stopwatch.GetTimestamp();
+            _payloadBytes = 0;
+            _packets = 0;
+            Rate = null;
+        }
     }
 
-    private sealed class PeerLink(Guid id, string transport, WireTransport wire, CancellationTokenSource lifetime)
+    private sealed class PeerLink(Guid id, string transport, bool direct, WireTransport wire, CancellationTokenSource lifetime)
     {
         private readonly SemaphoreSlim _write = new(1);
         public Guid Id { get; } = id;
         public string Transport { get; } = transport;
+        public bool Direct { get; } = direct;
         public CancellationToken Token { get; } = lifetime.Token;
-        public bool Ready { get; set; }
+        public bool Ready => ConnectedAt.HasValue;
+        public DateTimeOffset? ConnectedAt { get; set; }
+        public (string Id, long SentAt)? PendingPing { get; set; }
+        public double? RoundTripTimeMs { get; set; }
 
-        public async Task SendAsync(string type, object payload, CancellationToken token)
+        public async Task SendAsync(string type, object payload, CancellationToken token, string? requestId = null)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token, token);
             timeout.CancelAfter(ControlTimeout);
             await _write.WaitAsync(timeout.Token);
-            try { await wire.WriteAsync(Protocol.EncodeControl(type, payload), timeout.Token); }
+            try { await wire.WriteAsync(Protocol.EncodeControl(type, payload, requestId), timeout.Token); }
             finally { _write.Release(); }
         }
 

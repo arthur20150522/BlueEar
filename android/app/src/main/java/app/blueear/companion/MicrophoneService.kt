@@ -18,6 +18,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
@@ -50,7 +51,12 @@ class MicrophoneService : Service() {
         }
         token = request
         try {
-            startForeground(notificationId, buildNotification(request), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            val notification = buildNotification(request)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(notificationId, notification)
+            }
             capture?.stop()
             capture = OpusMicrophone(
                 onReady = { controller.captureReady(request) },
@@ -213,6 +219,11 @@ private class OpusMicrophone(
                         buffer.limit(info.offset + info.size)
                         buffer.get(packet)
                         check(opusSampleCount(packet) == samplesPerFrame) { "手机 Opus 编码器不支持 20 ms 单声道帧" }
+                        if (sequence % (rate / samplesPerFrame) == 0) {
+                            check(source.activeRecordingConfiguration?.isClientSilenced != true) {
+                                "系统已静音手机麦克风。请检查麦克风隐私开关，并结束占用麦克风的通话或录音。"
+                            }
+                        }
                         if (sequence == 0) onReady()
                         onFrame(sequence++, sampleIndex, packet)
                         sampleIndex += samplesPerFrame

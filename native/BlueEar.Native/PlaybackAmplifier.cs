@@ -28,6 +28,7 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
     private string? _outputId;
     private string? _error;
     private double _gainDb;
+    private AudioEffectProfile _effects = AudioEffectProfile.Bypass;
     private Pipeline? _pipeline;
     private bool _notificationRegistered;
     private bool _disposed;
@@ -72,7 +73,7 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
                     || !IdEquals(sourceId, DefaultRenderId(devices)))
                     throw new BridgeException("boost_route_changed", "Windows 声音输出已更改，请重新选择播放增益路径。");
                 StopLocked(null);
-                var pipeline = new Pipeline(source, output, gainDb, QueueFailure);
+                var pipeline = new Pipeline(source, output, gainDb, _effects, QueueFailure);
                 source = null;
                 output = null;
                 _pipeline = pipeline;
@@ -104,6 +105,15 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
         {
             _gainDb = gainDb;
             _pipeline?.SetGain(gainDb);
+        }
+    }
+
+    internal void SetEffects(AudioEffectProfile profile)
+    {
+        lock (_gate)
+        {
+            _effects = profile;
+            _pipeline?.SetEffects(profile);
         }
     }
 
@@ -190,7 +200,7 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
             : null;
     }
 
-    private static bool IsSpeakerOrHeadphones(MMDevice device)
+    internal static bool IsSpeakerOrHeadphones(MMDevice device)
     {
         string driver = device.DeviceFriendlyName ?? "";
         if (VirtualGroup(device) is not null || driver.Contains("virtual", StringComparison.OrdinalIgnoreCase)
@@ -296,7 +306,7 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
         private readonly PlaybackGainLimiter _gain;
         private readonly Action<Pipeline, Exception?> _failed;
 
-        internal Pipeline(MMDevice source, MMDevice output, double gainDb, Action<Pipeline, Exception?> failed)
+        internal Pipeline(MMDevice source, MMDevice output, double gainDb, AudioEffectProfile effects, Action<Pipeline, Exception?> failed)
         {
             SourceId = source.ID;
             OutputId = output.ID;
@@ -313,6 +323,7 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
                     ReadFully = true,
                 };
                 _gain = new PlaybackGainLimiter(_buffer.ToSampleProvider(), gainDb);
+                _gain.SetEffects(effects);
                 _render = new WasapiOut(output, AudioClientShareMode.Shared, true, 40);
                 try
                 {
@@ -344,6 +355,7 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
         }
 
         internal void SetGain(double gainDb) => _gain.SetGain(gainDb);
+        internal void SetEffects(AudioEffectProfile profile) => _gain.SetEffects(profile);
 
         private void OnAudio(object? sender, WaveInEventArgs args)
         {
@@ -373,16 +385,14 @@ internal sealed class PlaybackAmplifier : IMMNotificationClient, IDisposable
 
 internal sealed class PlaybackGainLimiter : ISampleProvider
 {
-    private const float Ceiling = 0.98f;
     private readonly ISampleProvider _source;
-    private readonly float _release;
+    private readonly AudioEffectProcessor _effects;
     private float _gain;
-    private float _attenuation = 1f;
 
     internal PlaybackGainLimiter(ISampleProvider source, double gainDb)
     {
         _source = source;
-        _release = MathF.Exp(-1f / (.08f * source.WaveFormat.SampleRate));
+        _effects = new(source.WaveFormat.SampleRate, source.WaveFormat.Channels);
         SetGain(gainDb);
     }
 
@@ -400,27 +410,12 @@ internal sealed class PlaybackGainLimiter : ISampleProvider
         Volatile.Write(ref _gain, (float)Math.Pow(10d, gainDb / 20d));
     }
 
+    internal void SetEffects(AudioEffectProfile profile) => _effects.SetProfile(profile);
+
     public int Read(float[] buffer, int offset, int count)
     {
-        int end = offset + _source.Read(buffer, offset, count);
-        int channels = WaveFormat.Channels;
-        float gain = Volatile.Read(ref _gain);
-        for (int frame = offset; frame < end; frame += channels)
-        {
-            int next = Math.Min(end, frame + channels);
-            float peak = 0f;
-            for (int i = frame; i < next; i++)
-            {
-                float sample = buffer[i] * gain;
-                buffer[i] = float.IsFinite(sample) ? sample : 0f;
-                peak = Math.Max(peak, Math.Abs(buffer[i]));
-            }
-            float required = peak > Ceiling ? Ceiling / peak : 1f;
-            // Limit every channel by the same multiplier to preserve stereo balance.
-            _attenuation = Math.Min(required, 1f - (1f - _attenuation) * _release);
-            for (int i = frame; i < next; i++)
-                buffer[i] *= _attenuation;
-        }
-        return end - offset;
+        var read = _source.Read(buffer, offset, count);
+        _effects.Process(buffer.AsSpan(offset, read), Volatile.Read(ref _gain));
+        return read;
     }
 }

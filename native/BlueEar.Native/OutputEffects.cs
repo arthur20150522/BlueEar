@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Security;
 using System.Text;
@@ -16,6 +18,7 @@ internal interface IOutputEffectsProvider
 {
     OutputEffectsSnapshot Snapshot(IReadOnlyList<PlaybackBoostOutput> outputs);
     void Apply(string outputId, double gainDb);
+    void OpenDeviceSelector();
 }
 
 internal sealed class EqualizerApoOutputEffects : IOutputEffectsProvider
@@ -115,6 +118,24 @@ internal sealed class EqualizerApoOutputEffects : IOutputEffectsProvider
         }
     }
 
+    public void OpenDeviceSelector()
+    {
+        using var registry = OpenRegistry();
+        var installation = FindInstallation(registry)
+            ?? throw new BridgeException("output_effects_unavailable", "请先安装 64 位 Equalizer APO。");
+        var selector = new[] { "DeviceSelector.exe", "Configurator.exe" }
+            .Select(name => Path.Combine(installation.InstallDirectory, name)).FirstOrDefault(File.Exists)
+            ?? throw new BridgeException("selector_missing", "安装目录中缺少设备选择器，请检查 Equalizer APO 安装。");
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo(selector) { UseShellExecute = true, Verb = "runas" });
+        }
+        catch (Win32Exception exception) when (exception.NativeErrorCode == 1223)
+        {
+            throw new BridgeException("selector_cancelled", "已取消打开设备选择器。");
+        }
+    }
+
     private static OutputEffectsSnapshot Status(IReadOnlyList<PlaybackBoostOutput> outputs, string state, string message) =>
         new(Provider, state, outputs.Select(output => new OutputEffectEndpoint(output.Id, output.Name, "setup-required", 0)).ToArray(), message);
 
@@ -133,7 +154,7 @@ internal sealed class EqualizerApoOutputEffects : IOutputEffectsProvider
 
         var preRegistered = HasApoClass(registry, PreMix, dll);
         var postRegistered = HasApoClass(registry, PostMix, dll);
-        return preRegistered || postRegistered ? new(Path.GetFullPath(configPath), preRegistered, postRegistered) : null;
+        return preRegistered || postRegistered ? new(Path.GetFullPath(installPath), Path.GetFullPath(configPath), preRegistered, postRegistered) : null;
     }
 
     private static bool HasApoClass(RegistryKey registry, Guid id, string dll)
@@ -297,7 +318,7 @@ internal sealed class EqualizerApoOutputEffects : IOutputEffectsProvider
         exception is IOException or InvalidDataException or UnauthorizedAccessException
             or SecurityException or ArgumentException or NotSupportedException;
 
-    private sealed record Installation(string ConfigDirectory, bool PreRegistered, bool PostRegistered);
+    private sealed record Installation(string InstallDirectory, string ConfigDirectory, bool PreRegistered, bool PostRegistered);
     private sealed record Registration(string Stage, bool Disabled);
     private sealed record Profile(string Stage, double GainDb);
     private sealed record Managed(byte[]? Original, Dictionary<Guid, Profile> Profiles);
